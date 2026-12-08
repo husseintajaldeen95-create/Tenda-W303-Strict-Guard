@@ -16,15 +16,16 @@ public final class MacPolicyReconciliationLogic {
 
     /**
      * Compare the saved operation state with the actual start time read from the
-     * numbered router slot. A saved "modified" flag is never accepted as proof
-     * that the router currently contains 00:00.
+     * numbered router slot. policyRestoreDue is computed from this policy's live
+     * start/end times, not from a fixed global clock time. A saved "modified" flag
+     * is never accepted as proof that the router currently contains 00:00.
      */
     public static Decision evaluate(boolean readSuccessful, boolean identityMatches,
                                     boolean modified, boolean pending, String pendingOperation,
                                     int originalHour, int originalMinute,
                                     int currentHour, int currentMinute,
                                     String modifiedDate, String currentDate,
-                                    boolean dailyRestoreDue) {
+                                    boolean policyRestoreDue) {
         if (!readSuccessful) return Decision.UNVERIFIED;
         if (!identityMatches || !validTime(originalHour, originalMinute)
                 || !validTime(currentHour, currentMinute)) return Decision.CONFLICT;
@@ -37,7 +38,7 @@ public final class MacPolicyReconciliationLogic {
         if (pending) {
             if ("zero".equals(operation)) {
                 if (currentIsZero) return Decision.ZERO_CONFIRMED;
-                if (currentIsOriginal) return dailyRestoreDue
+                if (currentIsOriginal) return policyRestoreDue
                         ? Decision.RESTORE_CONFIRMED : Decision.RETRY_ZERO;
                 return Decision.CONFLICT;
             }
@@ -52,10 +53,10 @@ public final class MacPolicyReconciliationLogic {
         if (modified) {
             if (currentIsZero) return Decision.ZERO_CONFIRMED;
             if (currentIsOriginal) {
-                boolean sameOccurrenceDate = modifiedDate != null && !modifiedDate.isEmpty()
-                        && modifiedDate.equals(currentDate);
-                return sameOccurrenceDate && !dailyRestoreDue
-                        ? Decision.RETRY_ZERO : Decision.RESTORE_CONFIRMED;
+                // Keep retrying a missed zero while the policy window is still active,
+                // including after midnight for an overnight window. Once that policy's
+                // own end time has arrived, clear the stale ownership instead.
+                return policyRestoreDue ? Decision.RESTORE_CONFIRMED : Decision.RETRY_ZERO;
             }
             return Decision.CONFLICT;
         }

@@ -1,6 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+sh "$ROOT/tests/check_background_rescue_clock_wiring.sh"
+sh "$ROOT/tests/check_android_source_structure.sh"
 OUT="${TMPDIR:-/tmp}/tenda-w303-guard-tests"
 rm -rf "$OUT"
 mkdir -p "$OUT"

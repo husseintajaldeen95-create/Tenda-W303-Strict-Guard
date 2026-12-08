@@ -1,5 +1,6 @@
 package com.tenda.w303guard;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -51,6 +52,7 @@ import java.util.concurrent.Executors;
  */
 public class RouterBackgroundService extends Service {
     public static final String ACTION_START = "com.tenda.w303guard.action.MONITOR_START";
+    public static final String ACTION_RECOVER = "com.tenda.w303guard.action.MONITOR_RECOVER";
     public static final String ACTION_STOP = "com.tenda.w303guard.action.MONITOR_STOP";
     public static final String ACTION_UPDATE_INTERVAL = "com.tenda.w303guard.action.MONITOR_INTERVAL";
     public static final String ACTION_RETRY_AUTH = "com.tenda.w303guard.action.MONITOR_RETRY_AUTH";
@@ -104,6 +106,10 @@ public class RouterBackgroundService extends Service {
     private static final long DEVICE_SCAN_INTERVAL_MS = 15000L;
     private static final long MAC_OPERATION_TIMEOUT_MS = 90000L;
     private static final long DEVICE_SCAN_TIMEOUT_MS = 18000L;
+    // Low-frequency rescue alarm: the service itself still runs its normal 15-second
+    // cycle; this alarm only restarts it if Android/OEM battery management kills it.
+    private static final long BACKGROUND_RESCUE_INTERVAL_MS = 15L * 60L * 1000L;
+    private static final int BACKGROUND_RESCUE_REQUEST_CODE = 30329;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService networkExecutor = Executors.newSingleThreadExecutor();
@@ -272,6 +278,23 @@ public class RouterBackgroundService extends Service {
             return START_STICKY;
         }
 
+        if (ACTION_RECOVER.equals(action)) {
+            // Recovery must not turn Traffic Statistics on just because a MAC
+            // automation alarm or the boot receiver asked us to resume the service.
+            if (!hasAnyEnabledTask()) {
+                stopRequested = true;
+                stopForeground(true);
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            String savedHost = prefs.getString("router_ip", routerHost);
+            if (isPrivateIpv4(savedHost)) routerHost = savedHost;
+            pollIntervalMs = normalizeInterval(prefs.getInt(PREF_INTERVAL_MS, pollIntervalMs));
+            macAutomationStopping = prefs.getBoolean(PREF_MAC_AUTO_STOPPING, false);
+            startMonitoring();
+            return START_STICKY;
+        }
+
         if (intent != null && ACTION_START.equals(action)) {
             String requestedHost = intent.getStringExtra(EXTRA_ROUTER_HOST);
             if (isPrivateIpv4(requestedHost)) routerHost = requestedHost;
@@ -312,6 +335,7 @@ public class RouterBackgroundService extends Service {
             if (isTrafficEnabled()) schedulePoll(0L);
             if (isMacTaskActive()) scheduleMacAutomation(0L);
             if (hasAnyEnabledTask()) scheduleDeviceScan(1000L);
+            scheduleBackgroundRescueAlarm();
             return;
         }
         monitoring = true;
@@ -326,6 +350,7 @@ public class RouterBackgroundService extends Service {
         if (isTrafficEnabled()) schedulePoll(RETRY_DELAY_MS);
         if (isMacTaskActive()) scheduleMacAutomation(RETRY_DELAY_MS);
         if (hasAnyEnabledTask()) scheduleDeviceScan(1000L);
+        scheduleBackgroundRescueAlarm();
     }
 
     private void registerWifiCallback() {
@@ -1225,6 +1250,7 @@ public class RouterBackgroundService extends Service {
         }
         if (isMacStopping()) return;
         monitoring = false;
+        cancelBackgroundRescueAlarm();
         mainHandler.removeCallbacks(pollRunnable);
         mainHandler.removeCallbacks(routerReconnectRunnable);
         mainHandler.removeCallbacks(macAutomationRunnable);
@@ -1853,7 +1879,6 @@ public class RouterBackgroundService extends Service {
             return;
         }
         JSONArray policies = state.optJSONArray("policies");
-        boolean dailyRestoreDue = MacScheduleLogic.isRestoreTime(hour, minute);
         List<JSONObject> restoreOperations = new ArrayList<>();
         List<JSONObject> zeroOperations = new ArrayList<>();
         if (policies != null) {
@@ -1875,6 +1900,7 @@ public class RouterBackgroundService extends Service {
                 // Live router schedule times outrank old screenshots/snapshots.
                 // A 00:00 value remains app-owned only while its operation is tracked.
                 reconcileManualPolicyTimes(policy, live);
+                policy.remove("zeroOccurrenceDate");
 
                 String trackingStartDate = policy.optString("trackingStartDate", "");
                 if (trackingStartDate.isEmpty()) {
@@ -1889,12 +1915,23 @@ public class RouterBackgroundService extends Service {
                 String modifiedDate = pending
                         ? policy.optString("pendingDate", policy.optString("modifiedDate", ""))
                         : policy.optString("modifiedDate", "");
+                boolean policyRestoreDue = (modified || pending)
+                        && MacScheduleLogic.isPolicyRestoreDue(hour, minute,
+                        policy.optInt("startHour", -1), policy.optInt("startMinute", -1),
+                        policy.optInt("endHour", -1), policy.optInt("endMinute", -1),
+                        modifiedDate, date);
+                boolean pendingZero = pending && "zero".equals(pendingOperation);
+                if (modified || pendingZero) {
+                    schedulePolicyEndRescueAlarm(policy, modifiedDate, date, hour, minute);
+                } else {
+                    cancelPolicyEndRescueAlarm(number);
+                }
 
                 MacPolicyReconciliationLogic.Decision decision = MacPolicyReconciliationLogic.evaluate(
                         true, true, modified, pending, pendingOperation,
                         policy.optInt("startHour", -1), policy.optInt("startMinute", -1),
                         live.optInt("startHour", -1), live.optInt("startMinute", -1),
-                        modifiedDate, date, dailyRestoreDue);
+                        modifiedDate, date, policyRestoreDue);
 
                 switch (decision) {
                     case UNVERIFIED:
@@ -1909,24 +1946,37 @@ public class RouterBackgroundService extends Service {
                             macAutomationZeroedCount++;
                         }
                         if (MacScheduleLogic.shouldRestorePolicy(true, false, "",
-                                policy.optString("modifiedDate", ""), date, dailyRestoreDue)) {
+                                policy.optString("modifiedDate", ""), date, policyRestoreDue)) {
                             restoreOperations.add(policy);
                         }
                         continue;
                     case RETRY_ZERO:
-                        if (dailyRestoreDue) {
-                            // It is too late to begin a new zero window; clear the stale
-                            // tracking flag because the router already shows the original time.
+                        if (policyRestoreDue) {
+                            // The configured end time has passed; do not start a new
+                            // zero window after the policy's allowed interval has ended.
                             markMacOperationComplete(policy, false, "");
                         } else {
-                            // A false-positive saved flag must not cause an early reset
-                            // if the router clock moved backwards before this policy's start.
-                            if (!pending && !MacScheduleLogic.shouldZeroStart(hour, minute,
-                                    policy.optInt("startHour", -1), policy.optInt("startMinute", -1), day,
-                                    policy.optInt("startDay", -1), policy.optInt("endDay", -1))) {
-                                continue;
+                            // A false-positive saved flag must not cause a reset outside
+                            // this policy's live start/end window.
+                            if (!pending) {
+                                String occurrenceDate = MacScheduleLogic.getDueOccurrenceDate(hour, minute,
+                                        policy.optInt("startHour", -1), policy.optInt("startMinute", -1),
+                                        policy.optInt("endHour", -1), policy.optInt("endMinute", -1), day,
+                                        policy.optInt("startDay", -1), policy.optInt("endDay", -1), date);
+                                if (occurrenceDate == null || !MacScheduleLogic.isWithinPolicyWindow(hour, minute,
+                                        policy.optInt("startHour", -1), policy.optInt("startMinute", -1),
+                                        policy.optInt("endHour", -1), policy.optInt("endMinute", -1), day,
+                                        policy.optInt("startDay", -1), policy.optInt("endDay", -1))) {
+                                    continue;
+                                }
+                                try {
+                                    policy.put("zeroOccurrenceDate", occurrenceDate);
+                                } catch (JSONException ignored) {
+                                    // Do not submit a zero operation without its occurrence date.
+                                    continue;
+                                }
+                                setMacPending(policy, "zero", 0, 0, occurrenceDate);
                             }
-                            if (!pending) setMacPending(policy, "zero", 0, 0, date);
                             zeroOperations.add(policy);
                             continue;
                         }
@@ -1952,16 +2002,27 @@ public class RouterBackgroundService extends Service {
 
                 if (MacScheduleLogic.shouldRestorePolicy(policy.optBoolean("modified", false),
                         policy.optBoolean("pending", false), policy.optString("pendingOperation", ""),
-                        policy.optString("modifiedDate", ""), date, dailyRestoreDue)) {
+                        policy.optString("modifiedDate", ""), date, policyRestoreDue)) {
                     restoreOperations.add(policy);
                     continue;
                 }
 
                 if (MacScheduleLogic.shouldAttemptZeroPolicy(false, false, "")) {
-                    if (MacScheduleLogic.shouldZeroStartWithCatchUp(hour, minute,
-                            policy.optInt("startHour", -1), policy.optInt("startMinute", -1), day,
+                    String occurrenceDate = MacScheduleLogic.getDueOccurrenceDate(hour, minute,
+                            policy.optInt("startHour", -1), policy.optInt("startMinute", -1),
+                            policy.optInt("endHour", -1), policy.optInt("endMinute", -1), day,
+                            policy.optInt("startDay", -1), policy.optInt("endDay", -1), date);
+                    if (occurrenceDate != null && MacScheduleLogic.shouldZeroStartWithCatchUp(hour, minute,
+                            policy.optInt("startHour", -1), policy.optInt("startMinute", -1),
+                            policy.optInt("endHour", -1), policy.optInt("endMinute", -1), day,
                             policy.optInt("startDay", -1), policy.optInt("endDay", -1),
                             date, policy.optString("lastZeroDate", ""), trackingStartDate)) {
+                        try {
+                            policy.put("zeroOccurrenceDate", occurrenceDate);
+                        } catch (JSONException ignored) {
+                            // Do not submit a zero operation without its occurrence date.
+                            continue;
+                        }
                         zeroOperations.add(policy);
                     }
                 }
@@ -1981,7 +2042,7 @@ public class RouterBackgroundService extends Service {
                     + " | بانتظار الاستعادة " + pendingRestoreCount + " | تعارضات " + conflicts
                     + " | تصفير ناجح " + macAutomationZeroedCount
                     + " | استعادة ناجحة " + macAutomationRestoredCount
-                    + " | الاستعادة اليومية 23:55 | الفحص الدوري كل 15 ثانية.");
+                    + " | الاستعادة عند وقت نهاية كل سياسة | الفحص الدوري كل 15 ثانية.");
             scheduleNextMacAutomationCycle();
             return;
         }
@@ -2009,16 +2070,23 @@ public class RouterBackgroundService extends Service {
                     + " | بانتظار الاستعادة " + pendingRestoreCount + " | أخطاء قراءة " + readErrors
                     + " | تعارضات " + conflicts
                     + " | تصفير " + macAutomationZeroedCount + " | استعادة " + macAutomationRestoredCount
-                    + " | الاستعادة اليومية 23:55.");
+                    + " | الاستعادة عند وقت نهاية كل سياسة.");
             scheduleNextMacAutomationCycle();
         };
 
+        // Arm exact end-time alarms before sending writes. If Android kills the
+        // foreground service immediately after a zero operation, the end alarm
+        // can still wake the app and request restoration at this policy's end.
+        for (JSONObject policy : zeroOperations) {
+            String occurrenceDate = policy.optString("zeroOccurrenceDate", date);
+            schedulePolicyEndRescueAlarm(policy, occurrenceDate, date, hour, minute);
+        }
         Runnable runZeroOperations = () -> processMacPolicyOperations(
-                zeroOperations, 0, false, date, finishCycle);
+                zeroOperations, 0, false, date, hour, minute, finishCycle);
         if (restoreOperations.isEmpty()) {
             runZeroOperations.run();
         } else {
-            processMacPolicyOperations(restoreOperations, 0, true, date, runZeroOperations);
+            processMacPolicyOperations(restoreOperations, 0, true, date, hour, minute, runZeroOperations);
         }
     }
 
@@ -2037,7 +2105,7 @@ public class RouterBackgroundService extends Service {
             scheduleMacAutomation(RETRY_DELAY_MS);
             return;
         }
-        processMacPolicyOperations(restore, 0, true, routerDateFromStateOrToday(), () -> {
+        processMacPolicyOperations(restore, 0, true, routerDateFromStateOrToday(), -1, -1, () -> {
             macAutomationBusy = false;
             mainHandler.removeCallbacks(macAutomationWatchdog);
             if (hasModifiedMacPolicies(loadMacAutomationState())) {
@@ -2050,11 +2118,21 @@ public class RouterBackgroundService extends Service {
     }
 
     private void processMacPolicyOperations(List<JSONObject> operations, int index, boolean restore,
-                                            String date, Runnable onComplete) {
+                                            String date, int routerHour, int routerMinute,
+                                            Runnable onComplete) {
         if (!restore && (macAutomationStopping || isMacStopping())) { onComplete.run(); return; }
         if (index >= operations.size()) { onComplete.run(); return; }
         JSONObject policy = operations.get(index);
-        executeMacPolicyOperation(policy, restore, date, (success, message) -> {
+        String operationDate = restore ? date : policy.optString("zeroOccurrenceDate", date);
+        if (!restore && policy.optBoolean("pending", false)
+                && "zero".equals(policy.optString("pendingOperation", ""))) {
+            operationDate = policy.optString("pendingDate", operationDate);
+        }
+        // Pass the current router clock separately from the policy occurrence date.
+        // The occurrence date may be older during catch-up, while rescue scheduling
+        // must calculate the remaining delay from the router's current date/time.
+        executeMacPolicyOperation(policy, restore, operationDate, date, routerHour, routerMinute,
+                (success, message) -> {
             if (!success && message != null && !message.isEmpty()) {
                 if (message.startsWith("تم اعتماد وقت البداية اليدوي الجديد")) {
                     updateMacStatus("تم قبول التعديل اليدوي للسياسة " + policy.optString("number", "?")
@@ -2064,11 +2142,13 @@ public class RouterBackgroundService extends Service {
                             + policy.optString("number", "?") + ": " + message);
                 }
             }
-            mainHandler.postDelayed(() -> processMacPolicyOperations(operations, index + 1, restore, date, onComplete), 450L);
+            mainHandler.postDelayed(() -> processMacPolicyOperations(operations, index + 1, restore,
+                    date, routerHour, routerMinute, onComplete), 450L);
         });
     }
 
     private void executeMacPolicyOperation(JSONObject original, boolean restore, String date,
+                                           String routerDate, int routerHour, int routerMinute,
                                            PolicyOperationCallback callback) {
         int number = original.optInt("number", -1);
         if (number < 1 || number > 10) { callback.onResult(false, "رقم السياسة غير صالح."); return; }
@@ -2179,7 +2259,15 @@ public class RouterBackgroundService extends Service {
                     // preserve that live value; this automation never writes end time.
                     reconcileManualPolicyTimes(original, verified);
                     markMacOperationComplete(original, !restore, date);
-                    if (restore) macAutomationRestoredCount++; else macAutomationZeroedCount++;
+                    if (restore) {
+                        cancelPolicyEndRescueAlarm(number);
+                        macAutomationRestoredCount++;
+                    } else {
+                        if (routerHour >= 0 && routerMinute >= 0) {
+                            schedulePolicyEndRescueAlarm(original, date, routerDate, routerHour, routerMinute);
+                        }
+                        macAutomationZeroedCount++;
+                    }
                     callback.onResult(true, "تم الحفظ والتحقق من رقم السياسة وحقولها.");
                 })), 1700L);
             });
@@ -2193,6 +2281,8 @@ public class RouterBackgroundService extends Service {
             policy.put("modified", false);
             policy.put("modifiedDate", "");
             clearMacPending(policy);
+            policy.remove("zeroOccurrenceDate");
+            cancelPolicyEndRescueAlarm(policy.optInt("number", -1));
             saveMacPolicyState(policy);
         } catch (Exception ignored) { }
     }
@@ -2550,7 +2640,10 @@ public class RouterBackgroundService extends Service {
             String completedDate = date == null ? policy.optString("pendingDate", "") : date;
             policy.put("modifiedDate", modified ? completedDate : "");
             if (modified && !completedDate.isEmpty()) policy.put("lastZeroDate", completedDate);
-            clearMacPending(policy); saveMacPolicyState(policy);
+            clearMacPending(policy);
+            policy.remove("zeroOccurrenceDate");
+            if (!modified) cancelPolicyEndRescueAlarm(policy.optInt("number", -1));
+            saveMacPolicyState(policy);
         } catch (Exception ignored) { }
     }
 
@@ -2558,6 +2651,8 @@ public class RouterBackgroundService extends Service {
         try {
             if (date != null && !date.isEmpty()) policy.put("lastZeroDate", date);
             clearMacPending(policy);
+            policy.remove("zeroOccurrenceDate");
+            cancelPolicyEndRescueAlarm(policy.optInt("number", -1));
             saveMacPolicyState(policy);
         } catch (Exception ignored) { }
     }
@@ -2611,6 +2706,116 @@ public class RouterBackgroundService extends Service {
     private int normalizeInterval(int value) {
         if (value == 5000 || value == 10000) return value;
         return 3000;
+    }
+
+    private PendingIntent backgroundRescuePendingIntent() {
+        Intent intent = new Intent(this, BackgroundRescueReceiver.class)
+                .setAction(BackgroundRescueReceiver.ACTION_RESCUE);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getBroadcast(this, BACKGROUND_RESCUE_REQUEST_CODE, intent, flags);
+    }
+
+    private void scheduleBackgroundRescueAlarm() {
+        if (!hasAnyEnabledTask()) return;
+        try {
+            AlarmManager alarmManager = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (alarmManager == null) return;
+            long triggerAt = System.currentTimeMillis() + BACKGROUND_RESCUE_INTERVAL_MS;
+            PendingIntent pendingIntent = backgroundRescuePendingIntent();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                alarmManager.setExact(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
+            } else {
+                alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private PendingIntent policyEndRescuePendingIntent(int policyNumber) {
+        Intent intent = new Intent(this, BackgroundRescueReceiver.class)
+                .setAction(BackgroundRescueReceiver.ACTION_RESCUE)
+                .putExtra("policy_end_rescue_number", policyNumber);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getBroadcast(this, 30400 + policyNumber, intent, flags);
+    }
+
+    private void schedulePolicyEndRescueAlarm(JSONObject policy, String operationDate,
+                                              String routerDate, int routerHour, int routerMinute) {
+        int number = policy == null ? -1 : policy.optInt("number", -1);
+        int startHour = policy == null ? -1 : policy.optInt("startHour", -1);
+        int startMinute = policy == null ? -1 : policy.optInt("startMinute", -1);
+        int endHour = policy == null ? -1 : policy.optInt("endHour", -1);
+        int endMinute = policy == null ? -1 : policy.optInt("endMinute", -1);
+        if (number < 1 || number > 10 || !MacPolicyTimeOverrideLogic.isValidTime(startHour, startMinute)
+                || !MacPolicyTimeOverrideLogic.isValidTime(endHour, endMinute)) return;
+        try {
+            String occurrenceDate = operationDate;
+            if (occurrenceDate == null || !occurrenceDate.matches("\\d{4}-\\d{2}-\\d{2}")) {
+                occurrenceDate = routerDate;
+            }
+            int start = startHour * 60 + startMinute;
+            int end = endHour * 60 + endMinute;
+            String endDate = end > start ? occurrenceDate : shiftRouterDate(occurrenceDate, 1);
+            if (endDate == null || routerDate == null || routerHour < 0 || routerMinute < 0) return;
+
+            SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
+            format.setLenient(false);
+            Date routerNow = format.parse(routerDate + " " + two(routerHour) + ":" + two(routerMinute));
+            Date routerEnd = format.parse(endDate + " " + two(endHour) + ":" + two(endMinute));
+            if (routerNow == null || routerEnd == null) return;
+            long remaining = routerEnd.getTime() - routerNow.getTime();
+            // If the end time has already passed but a restore is still pending,
+            // retry the rescue after one minute instead of creating a one-second loop.
+            long delay = remaining <= 0L ? 60000L : Math.max(1000L, remaining);
+            long triggerAt = System.currentTimeMillis() + delay;
+            AlarmManager alarmManager = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (alarmManager == null) return;
+            PendingIntent pendingIntent = policyEndRescuePendingIntent(number);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                alarmManager.setExact(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
+            } else {
+                alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private String shiftRouterDate(String value, int days) {
+        if (value == null || !value.matches("\\d{4}-\\d{2}-\\d{2}")) return null;
+        try {
+            SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+            format.setLenient(false);
+            Date parsed = format.parse(value);
+            if (parsed == null) return null;
+            java.util.Calendar calendar = java.util.Calendar.getInstance(Locale.US);
+            calendar.setTime(parsed);
+            calendar.add(java.util.Calendar.DAY_OF_MONTH, days);
+            return format.format(calendar.getTime());
+        } catch (Exception ignored) { return null; }
+    }
+
+    private void cancelPolicyEndRescueAlarm(int policyNumber) {
+        if (policyNumber < 1 || policyNumber > 10) return;
+        try {
+            AlarmManager alarmManager = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (alarmManager != null) alarmManager.cancel(policyEndRescuePendingIntent(policyNumber));
+        } catch (Exception ignored) { }
+    }
+
+    private void cancelBackgroundRescueAlarm() {
+        try {
+            AlarmManager alarmManager = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (alarmManager != null) {
+                alarmManager.cancel(backgroundRescuePendingIntent());
+                for (int number = 1; number <= 10; number++) {
+                    alarmManager.cancel(policyEndRescuePendingIntent(number));
+                }
+            }
+        } catch (Exception ignored) { }
     }
 
     private void acquireLocks() {
@@ -2723,7 +2928,9 @@ public class RouterBackgroundService extends Service {
 
     @Override
     public void onDestroy() {
+        boolean tasksRemainEnabled = hasAnyEnabledTask();
         monitoring = false;
+        if (tasksRemainEnabled) scheduleBackgroundRescueAlarm();
         mainHandler.removeCallbacksAndMessages(null);
         if (connectivityManager != null && wifiCallback != null) {
             try { connectivityManager.unregisterNetworkCallback(wifiCallback); }

@@ -10,8 +10,8 @@ android {
         applicationId 'com.tenda.w303guard'
         minSdk 23
         targetSdk 28
-        versionCode 29
-        versionName '0.2.29-offline-manual-time'
+        versionCode 32
+        versionName '0.2.32-json-rescue-fix'
     }
 
     compileOptions {

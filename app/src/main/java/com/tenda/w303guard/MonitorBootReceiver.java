@@ -23,7 +23,7 @@ public class MonitorBootReceiver extends BroadcastReceiver {
             prefs.edit().putBoolean(RouterBackgroundService.PREF_MAC_AUTO_STOPPING, true).apply();
         }
         Intent service = new Intent(context, RouterBackgroundService.class)
-                .setAction(RouterBackgroundService.ACTION_START);
+                .setAction(RouterBackgroundService.ACTION_RECOVER);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(service);

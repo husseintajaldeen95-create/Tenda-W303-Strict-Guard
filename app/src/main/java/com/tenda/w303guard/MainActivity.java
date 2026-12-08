@@ -20,6 +20,8 @@ import android.os.Bundle;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.text.InputType;
 import android.text.method.DigitsKeyListener;
 import android.text.Editable;
@@ -276,7 +278,7 @@ public class MainActivity extends Activity {
         gap(root, 10);
         LinearLayout macAutomationCard = card(root);
         macAutomationCard.addView(text("التصفير والاستعادة التلقائية لجدولة MAC", 17, true, DARK), matchWrap());
-        macAutomationCard.addView(text("يحفظ وقت البداية الأصلي لكل رقم سياسة MAC على حدة. كل سياسة تُحتسب مستقلة حتى إذا تطابق وقتها مع سياسة أخرى. عند حلول وقت بدايتها تُصفّر إلى 00:00، ثم تُستعاد الساعة 23:55. تعمل الأتمتة مع مراقبة المشتركين في خدمة خلفية واحدة وتنتظر عودة الراوتر عند الانقطاع.", 12, false, MUTED), matchWrap());
+        macAutomationCard.addView(text("يحفظ وقت البداية الأصلي لكل رقم سياسة MAC على حدة. كل سياسة تُحتسب مستقلة حتى إذا تطابق وقتها مع سياسة أخرى. عند بداية نافذة السماح تُصفّر بداية السياسة إلى 00:00، وعند وقت النهاية المحدد في السياسة نفسها تُستعاد قيمة البداية الأصلية. يقبل التطبيق أي وقت صالح من 00:00 إلى 23:59، ويدعم النوافذ التي تعبر منتصف الليل.", 12, false, MUTED), matchWrap());
         macAutomationStatusView = text("التصفير التلقائي متوقف. اتصل بالراوتر ثم ابدأ التشغيل لقراءة السياسات وحفظ أوقاتها الأصلية.", 12, true, MUTED);
         macAutomationStatusView.setPadding(0, dp(7), 0, dp(7));
         macAutomationCard.addView(macAutomationStatusView, matchWrap());
@@ -290,10 +292,14 @@ public class MainActivity extends Activity {
         macAutomationControls.addView(macAutomationStartButton, new LinearLayout.LayoutParams(0, -2, 2));
         macAutomationControls.addView(macAutomationStopButton, new LinearLayout.LayoutParams(0, -2, 1));
         macAutomationCard.addView(macAutomationControls, matchWrap());
+        Button batteryExemptionButton = button("السماح للتطبيق بالعمل أثناء نوم الهاتف", false);
+        batteryExemptionButton.setOnClickListener(v -> requestBackgroundExecutionExemption());
+        macAutomationCard.addView(batteryExemptionButton, matchWrap());
+        macAutomationCard.addView(text("مهم لاستمرار الجدولة: اسمح للتطبيق بتجاوز تحسين البطارية. بعض الهواتف تحتاج أيضاً إلى تفعيل التشغيل التلقائي والسماح بالنشاط في الخلفية من إعدادات الشركة المصنّعة.", 11, false, MUTED), matchWrap());
         Button macAuditButton = button("فحص تفاصيل سياسات MAC العشر", false);
         macAuditButton.setOnClickListener(v -> showMacPolicyAudit());
         macAutomationCard.addView(macAuditButton, matchWrap());
-        macAutomationCard.addView(text("مهم: يعتمد التنفيذ على ساعة الراوتر من Time Settings وليس ساعة الهاتف. لا يلزم إبقاء واجهة التطبيق مفتوحة. إذا انقطع Wi-Fi أو أُعيد تشغيل الراوتر تنتظر الخدمة ثم تستأنف عند عودة الاتصال. لا تستخدم Force stop ولا تمسح بيانات التطبيق أثناء وجود سياسات معدّلة.", 11, false, MUTED), matchWrap());
+        macAutomationCard.addView(text("يعتمد التنفيذ على ساعة الراوتر. يُصفّر التطبيق وقت البداية عند دخوله، ويستعيده عند وقت النهاية المحدد في السياسة نفسها، بما في ذلك النوافذ التي تعبر منتصف الليل. لا يلزم إنترنت خارجي ما دام الهاتف متصلاً بشبكة Wi-Fi الخاصة بالراوتر. إذا انقطع اتصال الهاتف بالراوتر نفسه فلا يمكن إرسال أوامر محلية حتى يعود الاتصال. لا تستخدم Force stop ولا تمسح بيانات التطبيق أثناء وجود سياسات معدّلة.", 11, false, MUTED), matchWrap());
 
         gap(root, 10);
         LinearLayout trafficCard = card(root);
@@ -1664,6 +1670,38 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private boolean isBackgroundExecutionExempt() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        try {
+            PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
+            return powerManager != null && powerManager.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void requestBackgroundExecutionExemption() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            toast("إعداد تحسين البطارية هذا غير مطلوب في إصدار Android الحالي.");
+            return;
+        }
+        if (isBackgroundExecutionExempt()) {
+            toast("تم بالفعل استثناء التطبيق من تحسين البطارية.");
+            return;
+        }
+        try {
+            Intent request = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(Uri.parse("package:" + getPackageName()));
+            startActivity(request);
+        } catch (Exception requestError) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Exception settingsError) {
+                toast("افتح إعدادات البطارية يدوياً واجعل Tenda W303 Guard دون قيود.");
+            }
+        }
+    }
+
     private void startMacAutomation() {
         if (webView == null || webView.getUrl() == null || !isAllowedRouterUri(Uri.parse(webView.getUrl()))) {
             toast("اتصل بالراوتر وسجّل الدخول أولاً.");
@@ -2529,9 +2567,12 @@ public class MainActivity extends Activity {
                 || preferences.getBoolean(RouterBackgroundService.PREF_MAC_AUTO_STOPPING, false)
                 || hasPendingMacRestoreInPreferences();
         updateLiveControls();
-        updateMacAutomationUi(macAutomationRunning
-                ? "أتمتة MAC محفوظة في الخدمة الخلفية؛ تستمر حتى عند إغلاق واجهة التطبيق."
-                : "التصفير التلقائي متوقف.");
+        String backgroundReliability = isBackgroundExecutionExempt()
+                ? "استثناء تحسين البطارية مفعّل."
+                : "تنبيه: تحسين البطارية قد يوقف الخدمة أثناء النوم؛ اضغط زر السماح بالعمل أثناء النوم.";
+        updateMacAutomationUi((macAutomationRunning
+                ? "أتمتة MAC محفوظة في الخدمة الخلفية؛ تستمر حتى عند إغلاق واجهة التطبيق. "
+                : "التصفير التلقائي متوقف. ") + backgroundReliability);
         restoreLastTrafficSnapshot();
         restoreLastDeviceSnapshots();
     }

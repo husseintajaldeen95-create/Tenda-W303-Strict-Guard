@@ -40,6 +40,14 @@ public final class MacPolicyTimeOverrideLogicTest {
         check(!MacPolicyTimeOverrideLogic.shouldAdoptManualEnd(22, 0, 22, 0),
                 "Unchanged end time must not be reported as an override");
 
+        // Any valid hour/minute is accepted; there is no 14:00 or 16:00 whitelist.
+        check(MacPolicyTimeOverrideLogic.isValidTime(0, 0),
+                "00:00 is a valid manually selected time");
+        check(MacPolicyTimeOverrideLogic.isValidTime(23, 59),
+                "23:59 is a valid manually selected time");
+        check(!MacPolicyTimeOverrideLogic.isValidTime(24, 0),
+                "hour 24 is rejected as an invalid time");
+
         // Invalid/incomplete reads must not become authoritative.
         check(!MacPolicyTimeOverrideLogic.shouldAdoptManualStart(
                 false, false, "", 16, 0, -1, -1),
